@@ -16,6 +16,9 @@ from app.config import settings
 from app.models.database import DocumentChunk, CaseFile
 from app.services.llm.gemini import GeminiClient
 
+# Import will be done lazily to avoid circular imports
+_enterprise_retriever_module = None
+
 logger = logging.getLogger(__name__)
 
 
@@ -36,6 +39,9 @@ class RetrievedChunk:
     caption: Optional[str] = None  # Image caption
     description: Optional[str] = None  # Detailed description
     metadata: Dict[str, Any] = field(default_factory=dict)
+    # Character positions for benchmark matching
+    start_char: Optional[int] = None
+    end_char: Optional[int] = None
 
 
 @dataclass
@@ -78,7 +84,7 @@ class DocumentRetriever:
         db: AsyncSession,
         top_k: Optional[int] = None,
     ) -> RetrievalResult:
-        """Retrieve relevant chunks for a query.
+        """Retrieve relevant chunks using pgvector KNN search.
 
         Args:
             query: Search query
@@ -94,15 +100,43 @@ class DocumentRetriever:
         try:
             # Generate query embedding
             query_embedding = await self.gemini.embed(query)
+            embedding_str = "[" + ",".join(str(x) for x in query_embedding) + "]"
 
-            # Retrieve chunks with embeddings
+            # Use pgvector's native KNN search with halfvec cast
+            # Dimensions configured via EMBEDDING_DIMENSIONS setting
+            # 1 - cosine_distance = cosine_similarity
+            dims = settings.EMBEDDING_DIMENSIONS
+            sql = text(f"""
+                SELECT
+                    dc.id,
+                    dc.file_id,
+                    dc.content,
+                    dc.chunk_index,
+                    dc.page_number,
+                    dc.section,
+                    dc.content_type,
+                    dc.image_data,
+                    dc.image_format,
+                    dc.caption,
+                    dc.description,
+                    dc.chunk_metadata,
+                    dc.start_char,
+                    dc.end_char,
+                    cf.filename,
+                    1 - (CAST(dc.embedding AS halfvec({dims})) <=> CAST(:embedding AS halfvec({dims}))) as similarity
+                FROM document_chunks dc
+                JOIN case_files cf ON dc.file_id = cf.id
+                WHERE cf.case_id = :case_id
+                AND dc.embedding IS NOT NULL
+                ORDER BY CAST(dc.embedding AS halfvec({dims})) <=> CAST(:embedding AS halfvec({dims}))
+                LIMIT :top_k
+            """)
+
             result = await db.execute(
-                select(DocumentChunk, CaseFile.filename)
-                .join(CaseFile, DocumentChunk.file_id == CaseFile.id)
-                .where(CaseFile.case_id == case_id)
-                .where(DocumentChunk.embedding.isnot(None))
+                sql,
+                {"case_id": str(case_id), "embedding": embedding_str, "top_k": top_k}
             )
-            rows = result.all()
+            rows = result.fetchall()
 
             if not rows:
                 return RetrievalResult(
@@ -112,43 +146,29 @@ class DocumentRetriever:
                     context="",
                 )
 
-            # Calculate similarities
-            scored_chunks = []
-            for chunk, file_name in rows:
-                if chunk.embedding:
-                    similarity = self._cosine_similarity(
-                        query_embedding,
-                        chunk.embedding
-                    )
-                    if similarity >= self.similarity_threshold:
-                        scored_chunks.append((chunk, file_name, similarity))
-
-            # Sort by similarity
-            scored_chunks.sort(key=lambda x: x[2], reverse=True)
-
-            # Take top k
-            top_chunks = scored_chunks[:top_k]
-
-            # Build result
-            retrieved_chunks = [
-                RetrievedChunk(
-                    chunk_id=chunk.id,
-                    file_id=chunk.file_id,
-                    content=chunk.content,
-                    similarity=similarity,
-                    chunk_index=chunk.chunk_index,
-                    page_number=chunk.page_number,
-                    section=chunk.section,
-                    file_name=file_name,
-                    content_type=chunk.content_type or "text",
-                    image_data=chunk.image_data,
-                    image_format=chunk.image_format,
-                    caption=chunk.caption,
-                    description=chunk.description,
-                    metadata=chunk.chunk_metadata or {},
-                )
-                for chunk, file_name, similarity in top_chunks
-            ]
+            # Build result - filter by similarity threshold
+            retrieved_chunks = []
+            for row in rows:
+                similarity = float(row.similarity)
+                if similarity >= self.similarity_threshold:
+                    retrieved_chunks.append(RetrievedChunk(
+                        chunk_id=row.id,
+                        file_id=row.file_id,
+                        content=row.content,
+                        similarity=similarity,
+                        chunk_index=row.chunk_index or 0,
+                        page_number=row.page_number,
+                        section=row.section,
+                        file_name=row.filename,
+                        content_type=row.content_type or "text",
+                        image_data=row.image_data,
+                        image_format=row.image_format,
+                        caption=row.caption,
+                        description=row.description,
+                        metadata=row.chunk_metadata or {},
+                        start_char=row.start_char,
+                        end_char=row.end_char,
+                    ))
 
             # Build context string
             context = self._build_context(retrieved_chunks)
@@ -156,7 +176,7 @@ class DocumentRetriever:
             return RetrievalResult(
                 query=query,
                 chunks=retrieved_chunks,
-                total_found=len(scored_chunks),
+                total_found=len(retrieved_chunks),
                 context=context,
             )
 
@@ -219,7 +239,7 @@ class DocumentRetriever:
         file_id: UUID,
         db: AsyncSession,
     ) -> RetrievalResult:
-        """Retrieve from a specific file.
+        """Retrieve from a specific file using pgvector KNN.
 
         Args:
             query: Search query
@@ -232,47 +252,72 @@ class DocumentRetriever:
         try:
             # Generate query embedding
             query_embedding = await self.gemini.embed(query)
+            embedding_str = "[" + ",".join(str(x) for x in query_embedding) + "]"
 
-            # Get chunks for specific file
+            # Use pgvector KNN for specific file with halfvec cast
+            # Dimensions configured via EMBEDDING_DIMENSIONS setting
+            dims = settings.EMBEDDING_DIMENSIONS
+            sql = text(f"""
+                SELECT
+                    dc.id,
+                    dc.file_id,
+                    dc.content,
+                    dc.chunk_index,
+                    dc.page_number,
+                    dc.section,
+                    dc.content_type,
+                    dc.image_data,
+                    dc.image_format,
+                    dc.caption,
+                    dc.description,
+                    dc.chunk_metadata,
+                    dc.start_char,
+                    dc.end_char,
+                    cf.filename,
+                    1 - (CAST(dc.embedding AS halfvec({dims})) <=> CAST(:embedding AS halfvec({dims}))) as similarity
+                FROM document_chunks dc
+                JOIN case_files cf ON dc.file_id = cf.id
+                WHERE dc.file_id = :file_id
+                AND dc.embedding IS NOT NULL
+                ORDER BY CAST(dc.embedding AS halfvec({dims})) <=> CAST(:embedding AS halfvec({dims}))
+                LIMIT :top_k
+            """)
+
             result = await db.execute(
-                select(DocumentChunk, CaseFile.filename)
-                .join(CaseFile, DocumentChunk.file_id == CaseFile.id)
-                .where(DocumentChunk.file_id == file_id)
+                sql,
+                {"file_id": str(file_id), "embedding": embedding_str, "top_k": self.top_k}
             )
-            rows = result.all()
+            rows = result.fetchall()
 
-            scored_chunks = []
-            for chunk, file_name in rows:
-                if chunk.embedding:
-                    similarity = self._cosine_similarity(
-                        query_embedding,
-                        chunk.embedding
-                    )
-                    if similarity >= self.similarity_threshold:
-                        scored_chunks.append((chunk, file_name, similarity))
-
-            scored_chunks.sort(key=lambda x: x[2], reverse=True)
-            top_chunks = scored_chunks[:self.top_k]
-
-            retrieved_chunks = [
-                RetrievedChunk(
-                    chunk_id=chunk.id,
-                    file_id=chunk.file_id,
-                    content=chunk.content,
-                    similarity=similarity,
-                    page_number=chunk.page_number,
-                    section=chunk.section,
-                    file_name=file_name,
-                )
-                for chunk, file_name, similarity in top_chunks
-            ]
+            retrieved_chunks = []
+            for row in rows:
+                similarity = float(row.similarity)
+                if similarity >= self.similarity_threshold:
+                    retrieved_chunks.append(RetrievedChunk(
+                        chunk_id=row.id,
+                        file_id=row.file_id,
+                        content=row.content,
+                        similarity=similarity,
+                        chunk_index=row.chunk_index or 0,
+                        page_number=row.page_number,
+                        section=row.section,
+                        file_name=row.filename,
+                        content_type=row.content_type or "text",
+                        image_data=row.image_data,
+                        image_format=row.image_format,
+                        caption=row.caption,
+                        description=row.description,
+                        metadata=row.chunk_metadata or {},
+                        start_char=row.start_char,
+                        end_char=row.end_char,
+                    ))
 
             context = self._build_context(retrieved_chunks)
 
             return RetrievalResult(
                 query=query,
                 chunks=retrieved_chunks,
-                total_found=len(scored_chunks),
+                total_found=len(retrieved_chunks),
                 context=context,
             )
 
@@ -500,3 +545,73 @@ If the documents don't contain enough information to fully answer the question, 
         result = await self.retrieve(query, case_id, db, top_k)
         answer = await self.generate_answer(query, result.context, result.chunks)
         return result, answer
+
+    async def enterprise_search(
+        self,
+        query: str,
+        case_id: UUID,
+        db: AsyncSession,
+        top_k: Optional[int] = None,
+    ) -> RetrievalResult:
+        """Use enterprise pipeline for high-quality retrieval.
+
+        This uses the full enterprise RAG pipeline with:
+        - Query understanding (LLM-based planning)
+        - HyDE (Hypothetical Document Embedding)
+        - Hybrid search (semantic + keyword BM25)
+        - RRF (Reciprocal Rank Fusion)
+        - Cross-encoder reranking
+
+        Args:
+            query: Search query
+            case_id: Case ID
+            db: Database session
+            top_k: Number of results
+
+        Returns:
+            RetrievalResult with ranked chunks
+        """
+        global _enterprise_retriever_module
+
+        # Lazy import to avoid circular imports
+        if _enterprise_retriever_module is None:
+            from app.services.rag import enterprise_retriever
+            _enterprise_retriever_module = enterprise_retriever
+
+        enterprise = _enterprise_retriever_module.EnterpriseRetriever(
+            gemini_client=self.gemini,
+            rrf_k=settings.RRF_K,
+            semantic_k=settings.SEMANTIC_K,
+            keyword_k=settings.KEYWORD_K,
+            rerank_candidates=settings.RERANK_CANDIDATES,
+            final_top_k=settings.FINAL_TOP_K,
+            enable_hyde=settings.ENABLE_HYDE,
+            enable_reranking=settings.ENABLE_RERANKING,
+        )
+        return await enterprise.search(query, case_id, db, top_k)
+
+    async def smart_search(
+        self,
+        query: str,
+        case_id: UUID,
+        db: AsyncSession,
+        top_k: Optional[int] = None,
+    ) -> RetrievalResult:
+        """Smart search that uses enterprise pipeline if enabled.
+
+        Automatically chooses between simple KNN and enterprise pipeline
+        based on configuration.
+
+        Args:
+            query: Search query
+            case_id: Case ID
+            db: Database session
+            top_k: Number of results
+
+        Returns:
+            RetrievalResult with ranked chunks
+        """
+        if settings.ENABLE_ENTERPRISE_RAG:
+            return await self.enterprise_search(query, case_id, db, top_k)
+        else:
+            return await self.retrieve(query, case_id, db, top_k)

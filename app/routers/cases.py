@@ -22,7 +22,8 @@ from app.schemas.schemas import (
 from app.services.processing.pipeline import (
     DocumentProcessor, ProcessingStatus, process_file_background
 )
-from app.services.rag.retriever import DocumentRetriever
+from app.services.rag.agentic_rag import AgenticRAG
+from app.services.rag.enterprise_retriever import EnterpriseRetriever
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -304,38 +305,72 @@ async def search_case_files(
     if not case:
         raise HTTPException(status_code=404, detail="Case not found")
 
-    # Perform RAG search
-    retriever = DocumentRetriever(top_k=top_k)
-    retrieval_result, answer = await retriever.search_and_answer(q, case_id, db, top_k)
+    # Perform Agentic RAG search
+    agentic_rag = AgenticRAG(
+        enterprise_retriever=EnterpriseRetriever(),
+        max_iterations=settings.AGENTIC_RAG_MAX_ITERATIONS,
+        use_enterprise_retrieval=settings.ENABLE_ENTERPRISE_RAG,
+        min_confidence_to_answer=settings.AGENTIC_RAG_MIN_CONFIDENCE,
+        search_top_k=top_k,
+    )
+
+    state = await agentic_rag.process(
+        question=q,
+        case_id=case_id,
+        db=db,
+    )
+    answer = state.final_answer or "Unable to generate answer."
+
+    chunk_ids: List[UUID] = []
+    for evidence in state.all_evidence:
+        if not evidence.chunk_id:
+            continue
+        try:
+            chunk_ids.append(UUID(evidence.chunk_id))
+        except ValueError:
+            continue
+    chunk_map: dict[str, tuple[DocumentChunk, CaseFile]] = {}
+    if chunk_ids:
+        chunk_rows = await db.execute(
+            select(DocumentChunk, CaseFile)
+            .join(CaseFile, DocumentChunk.file_id == CaseFile.id)
+            .where(DocumentChunk.id.in_(chunk_ids), CaseFile.case_id == case_id)
+        )
+        for chunk, case_file in chunk_rows.all():
+            chunk_map[str(chunk.id)] = (chunk, case_file)
 
     # Group chunks by file
     file_results: dict[UUID, SearchResultSchema] = {}
-    for chunk in retrieval_result.chunks:
-        if chunk.file_id not in file_results:
-            file_results[chunk.file_id] = SearchResultSchema(
-                file_id=chunk.file_id,
-                file=chunk.file_name or "Unknown",
-                path=chunk.file_name or "",
+    for evidence in state.all_evidence:
+        if not evidence.chunk_id or evidence.chunk_id not in chunk_map:
+            continue
+
+        chunk, case_file = chunk_map[evidence.chunk_id]
+        if case_file.id not in file_results:
+            file_results[case_file.id] = SearchResultSchema(
+                file_id=case_file.id,
+                file=case_file.filename or "Unknown",
+                path=case_file.filepath or case_file.filename or "",
                 matches=[],
-                best_score=0.0
+                best_score=0.0,
             )
 
         match = SearchMatchSchema(
             chunk_index=chunk.chunk_index,
-            content=chunk.content,
-            score=chunk.similarity,
-            page_number=chunk.page_number
+            content=evidence.content,
+            score=evidence.relevance_score,
+            page_number=chunk.page_number or evidence.page_number,
         )
-        file_results[chunk.file_id].matches.append(match)
+        file_results[case_file.id].matches.append(match)
 
-        if chunk.similarity > file_results[chunk.file_id].best_score:
-            file_results[chunk.file_id].best_score = chunk.similarity
+        if evidence.relevance_score > file_results[case_file.id].best_score:
+            file_results[case_file.id].best_score = evidence.relevance_score
 
     return SearchResponse(
         query=q,
         results=list(file_results.values()),
-        total=retrieval_result.total_found,
-        answer=answer
+        total=len(state.all_evidence),
+        answer=answer,
     )
 
 

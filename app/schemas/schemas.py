@@ -234,6 +234,7 @@ class ChatResponse(BaseModel):
 class ClarificationResponse(BaseModel):
     session_id: UUID
     responses: dict  # question -> answer mapping
+    original_query: Optional[str] = None
 
 
 class ChatSessionResponse(BaseModel):

@@ -24,10 +24,19 @@ class Settings(BaseSettings):
     XAI_API_KEY: Optional[str] = None
 
     # ─────────────────────────────────────────────────────────────────────────
+    # VERTEX AI (Alternative to Google AI Studio)
+    # ─────────────────────────────────────────────────────────────────────────
+    USE_VERTEX_AI: bool = False
+    VERTEX_PROJECT: Optional[str] = None
+    VERTEX_LOCATION: str = "us-central1"
+    VERTEX_ACCESS_TOKEN: Optional[str] = None  # Direct token auth
+    GOOGLE_CLOUD_PROJECT: Optional[str] = None  # For Vertex AI reranker
+
+    # ─────────────────────────────────────────────────────────────────────────
     # MODEL CONFIGURATION
     # ─────────────────────────────────────────────────────────────────────────
-    GEMINI_MODEL: str = "gemini-3-pro-preview"
-    GEMINI_VISION_MODEL: str = "gemini-3-pro-preview"  # For image analysis/multimodal
+    GEMINI_MODEL: str = "gemini-3-flash-preview"
+    GEMINI_VISION_MODEL: str = "gemini-3-flash-preview"  # For image analysis/multimodal
     GEMINI_TEMPERATURE: float = 1.0  # Gemini 3 Pro is best at temp 1
     GEMINI_THINKING_BUDGET: int = -1  # -1 for dynamic thinking
     GEMINI_TIMEOUT: int = 120  # Higher timeout for thinking models
@@ -82,11 +91,31 @@ class Settings(BaseSettings):
     # RAG CONFIGURATION
     # ─────────────────────────────────────────────────────────────────────────
     EMBEDDING_MODEL: str = "gemini-embedding-001"
-    EMBEDDING_DIMENSIONS: int = 3072  # Output dimensions
+    EMBEDDING_DIMENSIONS: int = 3072  # Full quality, indexed via halfvec cast
     VECTOR_PROVIDER: str = "local"  # local or vertex
     CHUNK_SIZE: int = 2048  # Input token limit
     CHUNK_OVERLAP: int = 200
-    RETRIEVAL_TOP_K: int = 10
+    RETRIEVAL_TOP_K: int = 20  # Top results for basic retrieval
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # ENTERPRISE RAG (Hybrid Retrieval Pipeline)
+    # ─────────────────────────────────────────────────────────────────────────
+    ENABLE_ENTERPRISE_RAG: bool = True  # Use enterprise pipeline vs simple KNN
+    ENABLE_HYDE: bool = True  # Hypothetical Document Embedding
+    ENABLE_RERANKING: bool = True  # Cross-encoder reranking
+    RRF_K: int = 60  # Reciprocal Rank Fusion constant
+    SEMANTIC_K: int = 20  # Semantic search candidates
+    KEYWORD_K: int = 20  # Keyword search candidates
+    RERANK_CANDIDATES: int = 40  # Candidates to rerank
+    FINAL_TOP_K: int = 10  # Final results returned
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # AGENTIC RAG (Iterative THINK-SEARCH-VALIDATE Loop)
+    # ─────────────────────────────────────────────────────────────────────────
+    AGENTIC_RAG_MAX_ITERATIONS: int = 10  # Max THINK-SEARCH-VALIDATE loops
+    AGENTIC_RAG_MIN_CONFIDENCE: float = 0.7  # Min confidence to stop early
+    AGENTIC_RAG_SEARCH_TOP_K: int = 10  # Results per search iteration
+    AGENTIC_RAG_VALIDATION_TOP_K: int = 10  # Evidence items per validation step
 
     # ─────────────────────────────────────────────────────────────────────────
     # CASE MANAGEMENT

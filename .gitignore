@@ -55,3 +55,15 @@ temp/
 # Database
 *.db
 *.sqlite3
+
+# Generated SQL (from template)
+init.sql
+
+# Benchmark results (large trace files)
+benchmarks/*/results/
+results/
+
+# Debug scripts
+debug_*.py
+test_*.py
+benchmarks/legalbench_rag/data/legalbenchrag/

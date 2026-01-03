@@ -12,7 +12,10 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import UUID, TIMESTAMP, ARRAY
 from sqlalchemy.orm import relationship, DeclarativeBase, Mapped, mapped_column
 from sqlalchemy.sql import func
+from pgvector.sqlalchemy import Vector
 import uuid6  # For UUIDv7 generation
+
+from app.config import settings
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -195,6 +198,11 @@ class CaseFile(Base, TimestampMixin):
     verification_source: Mapped[Optional[str]] = mapped_column(Text)
     citation: Mapped[Optional[str]] = mapped_column(Text)
 
+    # Legal classification (for filtered retrieval)
+    document_type: Mapped[Optional[str]] = mapped_column(String(50))  # contract, motion, brief, order, statute, regulation
+    jurisdiction: Mapped[Optional[str]] = mapped_column(String(100))  # US-Federal, US-CA, UK, etc.
+    practice_area: Mapped[Optional[str]] = mapped_column(String(100))  # corporate, litigation, IP, employment, etc.
+
     # Indexing status
     is_indexed: Mapped[bool] = mapped_column(Boolean, default=False)
     indexed_at: Mapped[Optional[datetime]] = mapped_column(TIMESTAMP(timezone=True))
@@ -209,6 +217,9 @@ class CaseFile(Base, TimestampMixin):
         Index("ix_case_files_case_id", "case_id"),
         Index("ix_case_files_category", "category"),
         Index("ix_case_files_is_indexed", "is_indexed"),
+        Index("ix_case_files_document_type", "document_type"),
+        Index("ix_case_files_jurisdiction", "jurisdiction"),
+        Index("ix_case_files_practice_area", "practice_area"),
     )
 
 
@@ -242,6 +253,10 @@ class DocumentChunk(Base, TimestampMixin):
     content: Mapped[str] = mapped_column(Text, nullable=False)
     page_number: Mapped[Optional[int]] = mapped_column(Integer)
 
+    # Character position tracking (for benchmark matching and citation resolution)
+    start_char: Mapped[Optional[int]] = mapped_column(Integer)
+    end_char: Mapped[Optional[int]] = mapped_column(Integer)
+
     # Multimodal content type
     content_type: Mapped[str] = mapped_column(
         String(20),
@@ -262,9 +277,9 @@ class DocumentChunk(Base, TimestampMixin):
     description: Mapped[Optional[str]] = mapped_column(Text)  # Detailed description for embedding
     surrounding_text: Mapped[Optional[str]] = mapped_column(Text)  # Text near image on page
 
-    # Embedding (stored as JSON array - works for both text and multimodal)
-    # For multimodal: uses Google's multimodalembedding@001 (1408 dim)
-    embedding: Mapped[Optional[List[float]]] = mapped_column(JSON)
+    # Embedding (using pgvector Vector type for KNN search)
+    # Dimensions configured via EMBEDDING_DIMENSIONS setting (indexed via halfvec cast)
+    embedding = mapped_column(Vector(settings.EMBEDDING_DIMENSIONS))
     embedding_model: Mapped[Optional[str]] = mapped_column(String(50))  # Model used
 
     # Section info (for structured documents)
@@ -281,6 +296,149 @@ class DocumentChunk(Base, TimestampMixin):
         Index("ix_document_chunks_file_id", "file_id"),
         Index("ix_document_chunks_chunk_index", "chunk_index"),
         Index("ix_document_chunks_content_type", "content_type"),
+        Index("ix_document_chunks_char_range", "file_id", "start_char", "end_char"),
+    )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Document Citation Model (for cross-document linking)
+# ─────────────────────────────────────────────────────────────────────────────
+
+class DocumentCitation(Base, TimestampMixin):
+    """Citation link between document chunks.
+
+    Tracks when one chunk references another (internal cross-references)
+    or external legal sources (case law, statutes, regulations).
+    Enables citation graph traversal and multi-hop retrieval.
+    """
+
+    __tablename__ = "document_citations"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        primary_key=True,
+        default=generate_uuid7,
+    )
+
+    # Source chunk containing the citation
+    source_chunk_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("document_chunks.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+
+    # The citation text as it appears in the document
+    citation_text: Mapped[str] = mapped_column(Text, nullable=False)
+
+    # Citation type classification
+    citation_type: Mapped[Optional[str]] = mapped_column(String(50))
+    # Types: internal, case_law, statute, regulation, contract_clause, definition
+
+    # Target chunk (for resolved internal references)
+    target_chunk_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("document_chunks.id", ondelete="SET NULL"),
+    )
+
+    # External reference metadata (for case law, statutes, etc.)
+    # Example: {"court": "Supreme Court", "reporter": "U.S.", "volume": 123, "page": 456, "year": 2020}
+    external_reference: Mapped[Optional[dict]] = mapped_column(JSON)
+
+    # Extraction confidence score (0.0 to 1.0)
+    confidence: Mapped[Optional[float]] = mapped_column(Float)
+
+    # Relationships
+    source_chunk: Mapped["DocumentChunk"] = relationship(
+        "DocumentChunk",
+        foreign_keys=[source_chunk_id],
+        backref="outgoing_citations",
+    )
+    target_chunk: Mapped[Optional["DocumentChunk"]] = relationship(
+        "DocumentChunk",
+        foreign_keys=[target_chunk_id],
+        backref="incoming_citations",
+    )
+
+    # Indexes
+    __table_args__ = (
+        Index("ix_document_citations_source", "source_chunk_id"),
+        Index("ix_document_citations_target", "target_chunk_id"),
+        Index("ix_document_citations_type", "citation_type"),
+    )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Document Structure Model (for hierarchical navigation)
+# ─────────────────────────────────────────────────────────────────────────────
+
+class DocumentStructure(Base, TimestampMixin):
+    """Hierarchical structure of a legal document.
+
+    Models the tree structure of legal documents:
+    Document → Articles → Sections → Subsections → Clauses
+
+    Enables navigation ("show parent section") and hierarchical
+    context expansion during retrieval.
+    """
+
+    __tablename__ = "document_structure"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        primary_key=True,
+        default=generate_uuid7,
+    )
+
+    # Which document this structure belongs to
+    file_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("case_files.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+
+    # Parent node (NULL for document root)
+    parent_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("document_structure.id", ondelete="CASCADE"),
+    )
+
+    # Hierarchy level (0=document, 1=article, 2=section, 3=subsection, etc.)
+    level: Mapped[int] = mapped_column(Integer, nullable=False)
+
+    # Section label as it appears in the document
+    label: Mapped[Optional[str]] = mapped_column(String(100))
+    # Examples: "Article III", "Section 2.1", "(a)", "WHEREAS"
+
+    # Section title/heading
+    title: Mapped[Optional[str]] = mapped_column(Text)
+    # Examples: "Representations and Warranties", "Definitions"
+
+    # Chunk range covered by this section
+    start_chunk_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("document_chunks.id", ondelete="SET NULL"),
+    )
+    end_chunk_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("document_chunks.id", ondelete="SET NULL"),
+    )
+
+    # Order within parent (for sibling ordering)
+    sort_order: Mapped[int] = mapped_column(Integer, default=0)
+
+    # Relationships
+    file: Mapped["CaseFile"] = relationship("CaseFile", backref="structure_nodes")
+    parent: Mapped[Optional["DocumentStructure"]] = relationship(
+        "DocumentStructure",
+        remote_side=[id],
+        backref="children",
+    )
+
+    # Indexes
+    __table_args__ = (
+        Index("ix_document_structure_file", "file_id"),
+        Index("ix_document_structure_parent", "parent_id"),
+        Index("ix_document_structure_level", "file_id", "level"),
     )
 
 
@@ -366,6 +524,11 @@ class ChatMessage(Base):
 
     # Pipeline metadata (for debugging/analysis)
     pipeline_metadata: Mapped[Optional[dict]] = mapped_column(JSON)
+
+    # Full response metadata (evidence, reasoning_steps, hypothesis, etc.)
+    # Note: "metadata" is reserved in SQLAlchemy, so we use "response_metadata"
+    # but map it to the "metadata" column in the DB
+    response_metadata: Mapped[Optional[dict]] = mapped_column("metadata", JSON)
 
     # Timestamp (UUIDv7 contains this, but explicit for queries)
     created_at: Mapped[datetime] = mapped_column(

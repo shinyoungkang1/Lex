@@ -1,0 +1,28 @@
+[
+  {
+    "query_id": "sample_001",
+    "query": "What is the governing law for this agreement?",
+    "dataset": "sample",
+    "ground_truth": [
+      {
+        "file": "sample_contract.txt",
+        "start_char": 0,
+        "end_char": 100,
+        "text": "This Agreement shall be governed by the laws of the State of Delaware."
+      }
+    ]
+  },
+  {
+    "query_id": "sample_002",
+    "query": "What is the termination notice period?",
+    "dataset": "sample",
+    "ground_truth": [
+      {
+        "file": "sample_contract.txt",
+        "start_char": 200,
+        "end_char": 300,
+        "text": "Either party may terminate this Agreement with 30 days written notice."
+      }
+    ]
+  }
+]
